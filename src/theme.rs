@@ -192,6 +192,17 @@ pub fn cover_uv(texture: Vec2, rect: Rect, anchor_right: bool) -> Rect {
     )
 }
 
+/// Fit the whole texture inside `rect` (like CSS `object-fit: contain`),
+/// centered, preserving its aspect ratio so nothing is cropped.
+pub fn contain_rect(texture: Vec2, rect: Rect) -> Rect {
+    if texture.x <= 0.0 || texture.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return rect;
+    }
+    let scale = (rect.width() / texture.x).min(rect.height() / texture.y);
+    let size = Vec2::new(texture.x * scale, texture.y * scale);
+    Rect::from_center_size(rect.center(), size)
+}
+
 pub fn focus_ring(painter: &egui::Painter, rect: Rect, radius: CornerRadius, color: Color32) {
     painter.rect_stroke(
         rect.expand(3.0),

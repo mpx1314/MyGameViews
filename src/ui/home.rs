@@ -32,14 +32,32 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
 
-    // ---- background banner (full bleed, subject anchored right) ----
+    // ---- background banner: show the whole artwork, never cropped ----
+    // A blurred colour field derived from the same image fills the screen
+    // behind it, so non-matching window ratios still look full-bleed.
     let mut banner_drawn = false;
     if let Some(game) = &game {
         if !game.banner.trim().is_empty() {
             if let Some(texture) = app.covers.texture(&game.banner, Kind::Banner) {
-                let size = texture.size_vec2();
-                let uv = theme::cover_uv(size, rect, true);
-                painter.image(texture.id(), rect, uv, Color32::WHITE);
+                if let Some(backdrop) = app.covers.texture(&game.banner, Kind::Backdrop) {
+                    let uv = theme::cover_uv(backdrop.size_vec2(), rect, false);
+                    painter.image(backdrop.id(), rect, uv, Color32::WHITE);
+                    painter.rect_filled(rect, 0, Color32::from_black_alpha(20));
+                } else {
+                    theme::gradient_v(
+                        &painter,
+                        rect,
+                        Color32::from_rgb(20, 22, 28),
+                        Color32::from_rgb(8, 9, 12),
+                    );
+                }
+                let fitted = theme::contain_rect(texture.size_vec2(), rect);
+                painter.image(
+                    texture.id(),
+                    fitted,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
                 banner_drawn = true;
             }
         }
