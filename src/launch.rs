@@ -117,7 +117,10 @@ fn same_program(a: &Path, b: &Path) -> bool {
 }
 
 fn normalized_program(path: &str) -> String {
-    path.trim().trim_matches('"').replace('/', "\\").to_lowercase()
+    path.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_lowercase()
 }
 
 /// When the match rule names a different full exe path than the program we
@@ -180,9 +183,7 @@ pub fn plan(game: &Game, mode: LaunchMode) -> Result<LaunchPlan, LaunchError> {
                 let track = match Matcher::from_game(game) {
                     Some(m) => TrackTarget::Watch(m),
                     None => {
-                        notes.push(
-                            "未配置游戏程序或进程匹配规则，无法统计游玩时长。".to_string(),
-                        );
+                        notes.push("未配置游戏程序或进程匹配规则，无法统计游玩时长。".to_string());
                         TrackTarget::None
                     }
                 };
@@ -219,21 +220,153 @@ pub fn plan(game: &Game, mode: LaunchMode) -> Result<LaunchPlan, LaunchError> {
     }
 }
 
+/// Windows ERROR_ELEVATION_REQUIRED: the target's manifest asks for
+/// administrator rights, which a plain CreateProcess cannot grant.
+const ERROR_ELEVATION_REQUIRED: i32 = 740;
+/// Windows ERROR_CANCELLED: the user dismissed the UAC prompt.
+#[cfg(windows)]
+const ERROR_CANCELLED: u32 = 1223;
+
+/// Build one Windows command-line string from an argument array, following
+/// the same quoting rules the C runtime / `CommandLineToArgvW` parse.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_join_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let needs_quotes = arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"');
+        if !needs_quotes {
+            out.push_str(arg);
+            continue;
+        }
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..backslashes * 2 + 1 {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        // Backslashes before the closing quote must be doubled so they do not
+        // escape the quote itself.
+        for _ in 0..backslashes * 2 {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    out
+}
+
+/// Fallback for programs whose manifest requires administrator rights
+/// (for example FLiNG trainer launchers). `ShellExecuteExW` with the
+/// `runas` verb raises the standard UAC consent prompt and starts the
+/// program elevated; returns the new process id (0 if it already exited).
+#[cfg(windows)]
+fn spawn_elevated(step: &LaunchStep) -> Result<u32, LaunchError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+        SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = wide("runas");
+    let file = wide(&step.program.to_string_lossy());
+    let params = windows_join_args(&step.args);
+    let params_w = if params.is_empty() {
+        None
+    } else {
+        Some(wide(&params))
+    };
+    let dir_w = step.workdir.as_ref().map(|d| wide(&d.to_string_lossy()));
+
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    info.lpDirectory = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    info.nShow = SW_SHOWNORMAL;
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_CANCELLED {
+            return Err(LaunchError::new(format!(
+                "已取消管理员授权，「{}」未启动",
+                step.program.display()
+            )));
+        }
+        let detail = std::io::Error::from_raw_os_error(code as i32);
+        return Err(LaunchError::new(format!(
+            "无法以管理员身份启动「{}」：{detail}",
+            step.program.display()
+        )));
+    }
+
+    if info.hProcess.is_null() {
+        return Ok(0);
+    }
+    let pid = unsafe { GetProcessId(info.hProcess) };
+    unsafe {
+        CloseHandle(info.hProcess);
+    }
+    Ok(pid)
+}
+
 /// Spawn one planned step and return its process id. The child handle is
 /// dropped on purpose: the game keeps running independently of the library.
+///
+/// Programs that require administrator rights (os error 740) are retried
+/// through `ShellExecuteExW` / UAC so trainers and launchers can start.
 pub fn spawn_step(step: &LaunchStep) -> Result<u32, LaunchError> {
     let mut cmd = Command::new(&step.program);
     cmd.args(&step.args);
     if let Some(dir) = &step.workdir {
         cmd.current_dir(dir);
     }
-    let child = cmd.spawn().map_err(|err| {
-        LaunchError::new(format!(
+    match cmd.spawn() {
+        Ok(child) => Ok(child.id()),
+        Err(err) if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) => {
+            #[cfg(windows)]
+            {
+                let _ = err;
+                spawn_elevated(step)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(LaunchError::new(format!(
+                    "无法启动「{}」：{err}",
+                    step.program.display()
+                )))
+            }
+        }
+        Err(err) => Err(LaunchError::new(format!(
             "无法启动「{}」：{err}",
             step.program.display()
-        ))
-    })?;
-    Ok(child.id())
+        ))),
+    }
 }
 
 /// Open a user configured URL or helper tool. Only ever called from an
@@ -478,6 +611,23 @@ mod tests {
         };
         let err = spawn_step(&step).unwrap_err();
         assert!(err.message.contains("无法启动"), "{}", err.message);
+    }
+
+    #[test]
+    fn windows_args_are_quoted_for_elevation() {
+        let args = vec![
+            "--level".to_string(),
+            "two words".to_string(),
+            r#"say "hi""#.to_string(),
+            r"C:\my dir\".to_string(),
+            "plain".to_string(),
+            "".to_string(),
+        ];
+        assert_eq!(
+            windows_join_args(&args),
+            r#"--level "two words" "say \"hi\"" "C:\my dir\\" plain """#
+        );
+        assert_eq!(windows_join_args(&[]), "");
     }
 
     #[test]

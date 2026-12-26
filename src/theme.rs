@@ -320,6 +320,23 @@ pub fn action_button(ui: &mut egui::Ui, spec: ButtonSpec<'_>) -> Response {
     response
 }
 
+/// Width of a label + value pair, for deciding whether it fits on screen.
+pub fn meta_width(painter: &egui::Painter, label: &str, value: &str) -> f32 {
+    let label_w = painter
+        .layout_no_wrap(
+            label.to_string(),
+            FontId::new(12.5, FontFamily::Proportional),
+            MUTED,
+        )
+        .size()
+        .x;
+    let value_w = painter
+        .layout_no_wrap(value.to_string(), FontId::new(14.0, bold()), TEXT)
+        .size()
+        .x;
+    label_w + 7.0 + value_w
+}
+
 /// Small text label + value pair used for the play records line.
 pub fn meta_pair(
     painter: &egui::Painter,

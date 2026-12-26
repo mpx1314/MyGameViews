@@ -199,65 +199,124 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let record = app.records.get(&game.id);
     let total = record.display_total();
     let last = format::last_played(record.last_played_unix, crate::model::unix_now());
+    let total_text = format::playtime(total);
     let meta_y = action_y + action_h / 2.0;
     let right_x = rect.right() - pad;
-    let total_w = theme::meta_pair(
-        &painter,
-        Pos2::new(right_x, meta_y),
-        "总游玩",
-        &format::playtime(total),
-        true,
-    );
-    theme::meta_pair(
-        &painter,
-        Pos2::new(right_x - total_w - 26.0, meta_y),
-        "上次游玩",
-        &last,
-        true,
-    );
+    // Keep the record readout clear of the buttons on narrow windows: drop
+    // "上次游玩" first, then the whole readout, rather than overlapping.
+    let buttons_end = x - 12.0;
+    let meta_room = right_x - buttons_end - 24.0;
+    let total_w = theme::meta_width(&painter, "总游玩", &total_text);
+    let last_w = theme::meta_width(&painter, "上次游玩", &last);
+    if meta_room >= total_w {
+        let total_w = theme::meta_pair(
+            &painter,
+            Pos2::new(right_x, meta_y),
+            "总游玩",
+            &total_text,
+            true,
+        );
+        if meta_room >= total_w + 26.0 + last_w {
+            theme::meta_pair(
+                &painter,
+                Pos2::new(right_x - total_w - 26.0, meta_y),
+                "上次游玩",
+                &last,
+                true,
+            );
+        }
+    }
 
     // ---- cover strip ----
+    // When every cover fits across the page, center the whole shelf. Otherwise
+    // show a centered window of whole cards and clamp the scroll so the
+    // selected cover is always inside it.
     let count = app.library.games.len();
     let step = cover_w + 16.0;
     let center_x = rect.center().x;
-    let visible_span = (w / step / 2.0 + 2.0) as i32;
+    let zoom = 1.075;
+    let shelf_half = (w / 2.0 - pad).max(0.0);
+    // Largest slot offset whose enlarged selected card still respects the page
+    // margin.
+    let half_slots = ((shelf_half - cover_w * zoom / 2.0) / step)
+        .floor()
+        .max(0.0);
+    let all_fit = count == 0
+        || (count as f32 - 1.0) * step / 2.0 + cover_w / 2.0 <= shelf_half;
+    let view_center = if all_fit {
+        count.saturating_sub(1) as f32 / 2.0
+    } else {
+        (selected_index as f32).clamp(half_slots, count as f32 - 1.0 - half_slots)
+    };
+    if !app.home.scroll_ready {
+        app.home.scroll = view_center;
+        app.home.scroll_ready = true;
+    }
+    // During scrolling, unselected cards slide in/out at the edges of this
+    // band; at rest it hides the next off-window card completely, so only
+    // complete cards are ever shown. The selected card is drawn unclipped on
+    // top so its glow/focus ring is never cut.
+    let shelf_clip = if all_fit {
+        None
+    } else {
+        let band_half = (half_slots + 1.0) * step - cover_w / 2.0 - 0.75;
+        Some(Rect::from_min_max(
+            Pos2::new(center_x - band_half, rect.top()),
+            Pos2::new(center_x + band_half, rect.bottom()),
+        ))
+    };
     let focus_zone = app.home.zone == HomeZone::Covers;
-    for i in 0..count {
-        let rel = i as f32 - app.home.scroll;
-        if rel.abs() > visible_span as f32 {
-            continue;
-        }
-        let scale = 1.0 + 0.075 * (1.0 - rel.abs().min(1.0));
-        let iw = cover_w * scale;
-        let ih = cover_h * scale;
-        let lift = 4.0 * (1.0 - rel.abs().min(1.0));
-        let item_rect = Rect::from_center_size(
-            Pos2::new(center_x + rel * step, strip_top + cover_h / 2.0 - lift),
-            Vec2::new(iw, ih),
-        );
-        if item_rect.right() < rect.left() - 80.0 || item_rect.left() > rect.right() + 80.0 {
-            continue;
-        }
-        let response = ui.interact(
-            item_rect,
-            egui::Id::new(("home-cover", i)),
-            Sense::click(),
-        );
-        let is_selected = i == selected_index;
-        draw_cover(
-            app,
-            ui,
-            &painter,
-            item_rect,
-            i,
-            is_selected,
-            response.hovered(),
-            focus_zone && is_selected,
-        );
-        if response.clicked() {
-            app.select_game(i);
+    let old_clip = ui.clip_rect();
+    // Pass 0 draws the neighbours, pass 1 draws the selected card last so it
+    // sits above them.
+    for pass in 0..2 {
+        for i in 0..count {
+            let is_selected = i == selected_index;
+            if is_selected != (pass == 1) {
+                continue;
+            }
+            let rel = i as f32 - app.home.scroll;
+            if !all_fit && rel.abs() > half_slots + 2.0 {
+                continue;
+            }
+            let scale = if is_selected { zoom } else { 1.0 };
+            let iw = cover_w * scale;
+            let ih = cover_h * scale;
+            let lift = if is_selected { 4.0 } else { 0.0 };
+            let item_rect = Rect::from_center_size(
+                Pos2::new(center_x + rel * step, strip_top + cover_h / 2.0 - lift),
+                Vec2::new(iw, ih),
+            );
+            if item_rect.right() < rect.left() - 140.0 || item_rect.left() > rect.right() + 140.0 {
+                continue;
+            }
+            let clip = match shelf_clip {
+                Some(band) if !is_selected => old_clip.intersect(band),
+                _ => old_clip,
+            };
+            ui.set_clip_rect(clip);
+            let clipped_painter = painter.with_clip_rect(clip);
+            let response = ui.interact(
+                item_rect,
+                egui::Id::new(("home-cover", i)),
+                Sense::click(),
+            );
+            draw_cover(
+                app,
+                ui,
+                &clipped_painter,
+                item_rect,
+                i,
+                is_selected,
+                response.hovered(),
+                focus_zone && is_selected,
+            );
+            if response.clicked() {
+                app.select_game(i);
+            }
         }
     }
+    ui.set_clip_rect(old_clip);
 
     // ---- wheel: one notch = one game, accumulated for high-resolution wheels ----
     if count > 1 {
@@ -294,8 +353,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
-    // ---- scroll animation, snapped to the selected index ----
-    let target = selected_index as f32;
+    // ---- scroll animation, snapped to the clamped shelf position ----
+    let target = view_center;
     let diff = target - app.home.scroll;
     if diff.abs() > 0.0008 {
         let dt = ui.input(|i| i.stable_dt).min(0.1);
@@ -310,7 +369,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     painter.text(
         Pos2::new(pad, rect.bottom() - 8.0),
         Align2::LEFT_BOTTOM,
-        "← → 切换游戏   Enter 游玩   Tab 同时启动   Esc 返回",
+        "← → 切换游戏   Enter 游玩   Tab 同时启动   F11 全屏   Esc 返回",
         FontId::new(11.5, FontFamily::Proportional),
         theme::DIM,
     );
@@ -365,6 +424,56 @@ fn draw_top_bar(
         Pos2::new(rect.right() - pad - pill_w, 18.0),
         Vec2::new(pill_w, pill_h),
     );
+
+    // "全屏 / 退出全屏" pill to the left of "全部游戏" (F11 / Alt+Enter also work).
+    let is_fullscreen = app.fullscreen;
+    let fs_label = if is_fullscreen { "退出全屏" } else { "全屏" };
+    let fs_galley = painter.layout_no_wrap(
+        fs_label.to_string(),
+        FontId::new(14.0, theme::bold()),
+        theme::TEXT,
+    );
+    let fs_icon_w = 17.0;
+    let fs_pill_w = fs_galley.size().x + fs_icon_w + 26.0;
+    let fs_pill = Rect::from_min_size(
+        Pos2::new(pill.left() - 10.0 - fs_pill_w, 18.0),
+        Vec2::new(fs_pill_w, pill_h),
+    );
+    let fs_response = ui
+        .interact(fs_pill, egui::Id::new("home-fullscreen"), Sense::click())
+        .on_hover_text("切换全屏 (F11 / Alt+Enter)");
+    let fs_fill = if fs_response.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+    };
+    painter.rect_filled(fs_pill, CornerRadius::same(18), fs_fill);
+    // Four outward corners for fullscreen, four inward corners when active.
+    let cx = fs_pill.left() + 14.0 + fs_icon_w / 2.0;
+    let cy = fs_pill.center().y;
+    let arm = 3.5;
+    let reach = 5.5;
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = Pos2::new(cx + sx * reach, cy + sy * reach);
+        let dx = if is_fullscreen { -sx } else { sx };
+        let dy = if is_fullscreen { -sy } else { sy };
+        painter.line_segment(
+            [corner, Pos2::new(corner.x + dx * arm, corner.y)],
+            Stroke::new(1.6, theme::TEXT),
+        );
+        painter.line_segment(
+            [corner, Pos2::new(corner.x, corner.y + dy * arm)],
+            Stroke::new(1.6, theme::TEXT),
+        );
+    }
+    painter.galley(
+        Pos2::new(fs_pill.left() + 14.0 + fs_icon_w + 4.0, cy - fs_galley.size().y / 2.0),
+        fs_galley,
+        theme::TEXT,
+    );
+    if fs_response.clicked() {
+        app.toggle_fullscreen(ui.ctx());
+    }
     let response = ui.interact(pill, egui::Id::new("home-all-games"), Sense::click());
     let fill = if response.hovered() {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)

@@ -39,6 +39,8 @@ pub struct HomeState {
     pub zone: HomeZone,
     pub button_focus: usize,
     pub scroll: f32,
+    /// False until the first frame positions the shelf for the current width.
+    pub scroll_ready: bool,
     pub wheel_accum: f32,
     pub fade_start: Instant,
     pub last_selected: Option<String>,
@@ -50,6 +52,7 @@ impl Default for HomeState {
             zone: HomeZone::Covers,
             button_focus: 0,
             scroll: 0.0,
+            scroll_ready: false,
             wheel_accum: 0.0,
             fade_start: Instant::now() - Duration::from_secs(1),
             last_selected: None,
@@ -109,6 +112,9 @@ pub struct App {
     pub allow_close: bool,
     pub close_requested: bool,
     pub minimized_by_us: bool,
+    /// Our own fullscreen intent; the OS-reported viewport flag can lag after
+    /// toggling, so the button and F11 must read a single source of truth.
+    pub fullscreen: bool,
     pub library_dirty: bool,
     pub library_dirty_at: Instant,
     pub last_launch: Option<(String, Instant)>,
@@ -194,6 +200,7 @@ impl App {
             allow_close: false,
             close_requested: false,
             minimized_by_us: false,
+            fullscreen: false,
             library_dirty: false,
             library_dirty_at: Instant::now(),
             last_launch: None,
@@ -532,11 +539,36 @@ impl App {
         }
     }
 
+    /// Toggle borderless fullscreen (hides the title bar and taskbar).
+    pub fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        ctx.request_repaint();
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context, active: bool) {
         let actions = self.gamepad.poll();
         if !active {
             // The window is minimized/hidden: drain the gamepad channel and
             // ignore input so presses meant for the game never reach the library.
+            return;
+        }
+        let alt_enter = ctx.input(|i| {
+            i.modifiers.alt
+                && i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+        });
+        if key_edge(ctx, Key::F11) || alt_enter {
+            self.toggle_fullscreen(ctx);
             return;
         }
         // Confirmation dialogs own the keyboard/gamepad until dismissed:
@@ -914,7 +946,7 @@ impl App {
         };
         egui::Area::new(egui::Id::new("toast"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -26.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 66.0))
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(fill.gamma_multiply(alpha))
@@ -929,6 +961,8 @@ impl App {
                     .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(18, 10))
                     .show(ui, |ui| {
+                        let max_w = (ctx.content_rect().width() - 96.0).clamp(260.0, 760.0);
+                        ui.set_max_width(max_w);
                         ui.label(
                             egui::RichText::new(text)
                                 .size(14.0)
