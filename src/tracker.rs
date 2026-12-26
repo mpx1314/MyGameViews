@@ -88,6 +88,7 @@ struct WatchState {
     baseline: HashSet<u32>,
     deadline_mono: f64,
     quiet: bool,
+    mode: LaunchMode,
 }
 
 struct ActiveState {
@@ -99,7 +100,7 @@ struct ActiveState {
     start_mono: f64,
     last_checkpoint_mono: f64,
     game_exe: String,
-    mode: String,
+    mode: LaunchMode,
     restart_matcher: Option<Matcher>,
 }
 
@@ -186,6 +187,7 @@ impl Engine {
         baseline: HashSet<u32>,
         timeout_secs: f64,
         quiet: bool,
+        mode: LaunchMode,
     ) {
         self.state = State::Watch(WatchState {
             game_id: game_id.to_string(),
@@ -194,6 +196,7 @@ impl Engine {
             baseline,
             deadline_mono: self.clock.mono_now() + timeout_secs,
             quiet,
+            mode,
         });
     }
 
@@ -238,7 +241,7 @@ impl Engine {
             start_mono: now_mono,
             last_checkpoint_mono: now_mono,
             game_exe: game_exe.to_string(),
-            mode: mode.slug().to_string(),
+            mode,
             restart_matcher,
         });
         events.push(TrackEvent::Started {
@@ -300,7 +303,7 @@ impl Engine {
                 Some(matcher.clone()),
                 started_unix,
                 &game_exe,
-                LaunchMode::Both,
+                watch.mode,
                 now_mono,
                 Some(matcher),
             );
@@ -397,6 +400,7 @@ impl Engine {
                     baseline,
                     RESTART_WATCH_SECS,
                     true,
+                    active.mode,
                 );
             }
         }
@@ -703,7 +707,15 @@ fn handle_launch(engine: &mut Engine, game: &Game, mode: LaunchMode, events: &mu
             }
         }
         TrackTarget::Watch(matcher) => {
-            engine.arm_watch(&game.id, matcher, launch_unix, baseline, WATCH_TIMEOUT_SECS, false);
+            engine.arm_watch(
+                &game.id,
+                matcher,
+                launch_unix,
+                baseline,
+                WATCH_TIMEOUT_SECS,
+                false,
+                mode,
+            );
         }
     }
 }
@@ -859,7 +871,7 @@ mod tests {
         let m = Matcher::parse(path).unwrap();
         let mut baseline = HashSet::new();
         baseline.insert(100);
-        e.arm_watch("g1", m, 2_000, baseline, 90.0, false);
+        e.arm_watch("g1", m, 2_000, baseline, 90.0, false, LaunchMode::Play);
 
         // Pre-existing process, same path: must not start a session.
         assert!(!started(&e.tick(&[proc(100, path, 1_000.0)])));
@@ -870,6 +882,7 @@ mod tests {
         let events = e.tick(&[proc(100, path, 1_000.0), proc(200, path, 2_005.0)]);
         assert!(started(&events));
         assert_eq!(e.records.active("g1").unwrap().started_unix, 2_005);
+        assert_eq!(e.records.active("g1").unwrap().mode, "play");
 
         clock.advance(60.0);
         e.tick(&[proc(200, path, 2_005.0)]);
@@ -882,7 +895,7 @@ mod tests {
     fn watch_timeout_adds_no_time() {
         let (mut e, clock) = engine(1_000);
         let m = Matcher::parse("game.exe").unwrap();
-        e.arm_watch("g1", m, 1_000, HashSet::new(), 90.0, false);
+        e.arm_watch("g1", m, 1_000, HashSet::new(), 90.0, false, LaunchMode::Play);
         clock.advance(91.0);
         let events = e.tick(&[]);
         assert!(events

@@ -116,6 +116,24 @@ fn same_program(a: &Path, b: &Path) -> bool {
     ca.to_string_lossy().to_lowercase() == cb.to_string_lossy().to_lowercase()
 }
 
+fn normalized_program(path: &str) -> String {
+    path.trim().trim_matches('"').replace('/', "\\").to_lowercase()
+}
+
+/// When the match rule names a different full exe path than the program we
+/// start (for example a loader such as `steamclient_loader.exe` that starts
+/// the real game), wait for that process instead of timing the loader.
+fn watch_for_other_exe(game: &Game, program: &Path) -> Option<Matcher> {
+    let rule = game.match_rule.trim().trim_matches('"');
+    if !(rule.contains('\\') || rule.contains('/')) {
+        return None;
+    }
+    if normalized_program(rule) == normalized_program(&program.to_string_lossy()) {
+        return None;
+    }
+    Matcher::parse(rule)
+}
+
 /// Build the exact list of programs to start for a mode, plus what to track.
 pub fn plan(game: &Game, mode: LaunchMode) -> Result<LaunchPlan, LaunchError> {
     let mut notes = Vec::new();
@@ -127,9 +145,13 @@ pub fn plan(game: &Game, mode: LaunchMode) -> Result<LaunchPlan, LaunchError> {
                 ));
             }
             let step = make_step(&game.exe, &game.args, &game.workdir)?;
+            let track = match watch_for_other_exe(game, &step.program) {
+                Some(m) => TrackTarget::Watch(m),
+                None => TrackTarget::Direct,
+            };
             Ok(LaunchPlan {
                 steps: vec![step],
-                track: TrackTarget::Direct,
+                track,
                 notes,
             })
         }
@@ -176,6 +198,10 @@ pub fn plan(game: &Game, mode: LaunchMode) -> Result<LaunchPlan, LaunchError> {
                 ));
             }
             let game_step = make_step(&game.exe, &game.args, &game.workdir)?;
+            let track = match watch_for_other_exe(game, &game_step.program) {
+                Some(m) => TrackTarget::Watch(m),
+                None => TrackTarget::Direct,
+            };
             let launcher_step =
                 make_step(&game.launcher, &game.launcher_args, &game.launcher_workdir)?;
             let mut steps = vec![game_step];
@@ -186,7 +212,7 @@ pub fn plan(game: &Game, mode: LaunchMode) -> Result<LaunchPlan, LaunchError> {
             }
             Ok(LaunchPlan {
                 steps,
-                track: TrackTarget::Direct,
+                track,
                 notes,
             })
         }
@@ -384,6 +410,52 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.track, TrackTarget::None);
         assert!(plan.notes.iter().any(|n| n.contains("无法统计")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play_waits_for_real_game_when_match_rule_is_another_exe() {
+        let dir = temp_dir("loader");
+        let mut g = base_game(&dir);
+        let loader = dir.join("steamclient_loader.exe");
+        let real = dir.join("GAMER520").join("real game.exe");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        touch(&loader);
+        touch(&real);
+        g.exe = loader.to_string_lossy().to_string();
+        g.launcher.clear();
+        g.match_rule = real.to_string_lossy().to_string();
+
+        let play_plan = plan(&g, LaunchMode::Play).unwrap();
+        assert_eq!(play_plan.steps.len(), 1);
+        assert_eq!(play_plan.steps[0].program, loader);
+        assert_eq!(
+            play_plan.track,
+            TrackTarget::Watch(Matcher::parse(&g.match_rule).unwrap())
+        );
+
+        // With a separate trainer, "both" still starts the loader + trainer
+        // and watches the real game process.
+        g.launcher = dir.join("launcher.exe").to_string_lossy().to_string();
+        let both = plan(&g, LaunchMode::Both).unwrap();
+        assert_eq!(both.steps.len(), 2);
+        assert_eq!(both.steps[0].program, loader);
+        assert!(matches!(both.track, TrackTarget::Watch(_)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play_tracks_direct_when_match_rule_is_same_exe_or_a_file_name() {
+        let dir = temp_dir("directrule");
+        let g = base_game(&dir);
+        let probe = |rule: &str| {
+            let mut c = g.clone();
+            c.match_rule = rule.to_string();
+            plan(&c, LaunchMode::Play).unwrap().track
+        };
+        assert_eq!(probe(&g.exe), TrackTarget::Direct);
+        assert_eq!(probe("game.exe"), TrackTarget::Direct);
+        assert_eq!(probe(&g.exe.to_uppercase()), TrackTarget::Direct);
         let _ = fs::remove_dir_all(&dir);
     }
 

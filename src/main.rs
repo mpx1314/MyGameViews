@@ -39,8 +39,21 @@ fn main() -> eframe::Result {
     )
 }
 
-/// A tiny procedural icon: dark rounded square with the accent play mark.
+/// Bundled app icon (also embedded into the exe resources by `build.rs`).
 fn app_icon() -> egui::IconData {
+    if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon-256.png")) {
+        let rgba = img.to_rgba8();
+        return egui::IconData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        };
+    }
+    fallback_icon()
+}
+
+/// Tiny procedural fallback if the bundled icon cannot be decoded.
+fn fallback_icon() -> egui::IconData {
     const SIZE: usize = 64;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     let center = 31.5f32;
